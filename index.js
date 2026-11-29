@@ -2,14 +2,15 @@
  * dsh-npm-update-notifier — Host half.
  *
  * Figures out which `@deepseek-ai/dsh` installation is running, asks the npm
- * registry about the current `latest` dist-tag, and serves one small JSON
- * document for the Client half:
+ * registry about the selected dist-tag and whether the installed version is
+ * published, and serves one small JSON document for the Client half:
  *
  *   GET /dsh-npm-update-notifier/status[?refresh=1]
  *
  * The Client half renders that document in Settings → General and as a
- * dismissible update notice. Nothing is written anywhere; the only data that
- * leaves the machine is a plain GET to the configured registry.
+ * dismissible update notice. The check itself writes nothing; the tag selector
+ * persists only `notifyTag` through DSH's configuration editor, and the only
+ * data that leaves the machine is a plain GET to the configured registry.
  *
  * @module dsh-npm-update-notifier
  */
@@ -17,6 +18,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import Schema from '@deepseek-ai/schemastery'
 
 export const name = 'dsh-npm-update-notifier'
 
@@ -26,11 +28,24 @@ export const STATUS_ROUTE = '/dsh-npm-update-notifier/status'
 /** The registry package this plugin watches by default. */
 const DEFAULT_PACKAGE_NAME = '@deepseek-ai/dsh'
 
+/** The npm dist-tag watched by default. */
+const DEFAULT_TAG = 'latest'
+
 const DEFAULT_OPTIONS = Object.freeze({
   packageName: DEFAULT_PACKAGE_NAME,
   registryUrl: 'https://registry.npmjs.org',
   checkIntervalMinutes: 60,
   timeoutMs: 10_000,
+  notifyTag: DEFAULT_TAG,
+})
+
+/**
+ * Only `notifyTag` is volatile so a settings-form edit applies without
+ * remounting the plugin. The remaining options stay ordinary configuration and
+ * are validated by {@link normalizeOptions}.
+ */
+export const Config = Schema.object({
+  notifyTag: Schema.string().default(DEFAULT_TAG).volatile(),
 })
 
 const PLUGIN_VERSION = readPluginVersion()
@@ -48,7 +63,7 @@ function readPluginVersion() {
 
 /** Coerce the row `config` into the options this plugin actually understands. */
 export function normalizeOptions(config) {
-  const input = config !== null && typeof config === 'object' ? config : {}
+  const input = unwrapConfig(config)
 
   const packageName =
     typeof input.packageName === 'string' && input.packageName.trim().length > 0
@@ -69,14 +84,35 @@ export function normalizeOptions(config) {
 
   const checkIntervalMinutes = clampNumber(input.checkIntervalMinutes, DEFAULT_OPTIONS.checkIntervalMinutes, 0, 24 * 60)
   const timeoutMs = clampNumber(input.timeoutMs, DEFAULT_OPTIONS.timeoutMs, 1_000, 60_000)
+  const notifyTag = normalizeTag(input.notifyTag)
 
-  return { packageName, registryUrl, checkIntervalMinutes, timeoutMs }
+  return { packageName, registryUrl, checkIntervalMinutes, timeoutMs, notifyTag }
 }
 
 function clampNumber(value, fallback, min, max) {
   const number = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN
   if (!Number.isFinite(number)) return fallback
   return Math.min(Math.max(number, min), max)
+}
+
+/** Coerce a configured npm dist-tag, falling back to `latest` when unusable. */
+function normalizeTag(value) {
+  if (typeof value !== 'string') return DEFAULT_TAG
+  const tag = value.trim()
+  if (tag.length === 0 || tag.length > 128 || /[\s\x00-\x1f]/.test(tag)) return DEFAULT_TAG
+  return tag
+}
+
+/** Unwrap the volatile `notifyTag` reference a Loader-supplied Config carries. */
+function unwrapConfig(config) {
+  const input = config !== null && typeof config === 'object' ? config : {}
+  const notifyTag = input.notifyTag
+  return {
+    ...input,
+    notifyTag: notifyTag !== null && typeof notifyTag === 'object' && typeof notifyTag.get === 'function'
+      ? notifyTag.get()
+      : notifyTag,
+  }
 }
 
 /** Strip the leading `v` and split a semver string. Returns undefined when invalid. */
@@ -237,9 +273,9 @@ function describeInstallation(found, resolvedVia) {
   }
 }
 
-/** The shell command that would upgrade this installation. */
-export function upgradeCommand(installKind, packageName = DEFAULT_PACKAGE_NAME) {
-  const specifier = `${packageName}@latest`
+/** The shell command that would install the selected dist-tag. */
+export function upgradeCommand(installKind, packageName = DEFAULT_PACKAGE_NAME, tag = DEFAULT_TAG) {
+  const specifier = `${packageName}@${normalizeTag(tag)}`
   switch (installKind) {
     case 'pnpm':
       return `pnpm add -g ${specifier}`
@@ -263,22 +299,93 @@ function isoOrUndefined(value) {
   return Number.isNaN(timestamp) ? undefined : new Date(timestamp).toISOString()
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Compare tag names with `latest` first, then alphabetically. */
+function compareTags(left, right) {
+  if (left === right) return 0
+  if (left === DEFAULT_TAG) return -1
+  if (right === DEFAULT_TAG) return 1
+  return left.localeCompare(right)
+}
+
 /**
  * Extract what the plugin needs from a full npm packument.
- * @returns `{ latest: { version, publishedAt }, installedPublishedAt }`
+ *
+ * Publication is decided by the registry's `versions` map, never by comparing
+ * version numbers: a version can be published under a tag other than `latest`.
+ * When `versions` is absent the answer is unknown rather than false.
  */
-export function parsePackument(packument, installedVersion) {
+export function parsePackument(packument, installedVersion, notifyTag = DEFAULT_TAG) {
   if (packument === null || typeof packument !== 'object') throw new Error('registry response was not a JSON object')
-  const distTags = packument['dist-tags']
-  const latestVersion = distTags !== null && typeof distTags === 'object' ? distTags.latest : undefined
+  const distTags = isRecord(packument['dist-tags']) ? packument['dist-tags'] : {}
+  const latestVersion = distTags.latest
   if (typeof latestVersion !== 'string' || latestVersion.length === 0) {
     throw new Error('registry response has no "latest" dist-tag')
   }
   if (parseVersion(latestVersion) === undefined) throw new Error(`registry "latest" tag is not a valid version (${latestVersion})`)
-  const time = packument.time !== null && typeof packument.time === 'object' ? packument.time : {}
+
+  const time = isRecord(packument.time) ? packument.time : {}
+  const versions = isRecord(packument.versions) ? packument.versions : undefined
+  const availableTags = Object.entries(distTags)
+    .filter(([, version]) => (
+      typeof version === 'string' &&
+      parseVersion(version) !== undefined &&
+      (versions === undefined || Object.hasOwn(versions, version))
+    ))
+    .map(([tag, version]) => ({ tag, version, publishedAt: isoOrUndefined(time[version]) }))
+    .sort((left, right) => compareTags(left.tag, right.tag))
+
+  const requested = normalizeTag(notifyTag)
+  const requestedVersion = distTags[requested]
+  let notify
+  if (typeof requestedVersion !== 'string' || parseVersion(requestedVersion) === undefined) {
+    notify = {
+      requested,
+      available: false,
+      reason: 'missing',
+      error: requested === DEFAULT_TAG
+        ? 'registry response has no valid "latest" dist-tag'
+        : `registry response has no "${requested}" dist-tag`,
+    }
+  } else if (versions !== undefined && !Object.hasOwn(versions, requestedVersion)) {
+    notify = {
+      requested,
+      available: false,
+      reason: 'unpublished',
+      error: `registry "${requested}" tag points to a version that is not published (${requestedVersion})`,
+    }
+  } else {
+    notify = {
+      requested,
+      available: true,
+      tag: requested,
+      version: requestedVersion,
+      publishedAt: isoOrUndefined(time[requestedVersion]),
+    }
+  }
+
+  const installed = typeof installedVersion === 'string' && installedVersion.length > 0 ? installedVersion : undefined
+  const installedTags = installed === undefined
+    ? []
+    : Object.keys(distTags).filter((tag) => distTags[tag] === installed)
+  const installedPublished = installed === undefined
+    ? undefined
+    : versions !== undefined
+      ? Object.hasOwn(versions, installed)
+      : installedTags.length > 0
+        ? true
+        : undefined
+
   return {
     latest: { version: latestVersion, publishedAt: isoOrUndefined(time[latestVersion]) },
-    installedPublishedAt: typeof installedVersion === 'string' ? isoOrUndefined(time[installedVersion]) : undefined,
+    notify,
+    availableTags,
+    installedPublished,
+    installedTags,
+    installedPublishedAt: installedPublished === true ? isoOrUndefined(time[installed]) : undefined,
   }
 }
 
@@ -299,11 +406,13 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
   const installed = installation !== undefined && typeof installation.error !== 'string'
     ? {
         version: installation.version,
+        published: undefined,
+        distTags: [],
         publishedAt: undefined,
         installKind: installation.installKind,
         installDir: installation.installDir,
       }
-    : { version: undefined, installKind: 'unknown' }
+    : { version: undefined, published: undefined, distTags: [], installKind: 'unknown' }
 
   if (installation !== undefined && typeof installation.error === 'string') {
     return {
@@ -350,7 +459,7 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
 
   let parsed
   try {
-    parsed = parsePackument(packument, installed.version)
+    parsed = parsePackument(packument, installed.version, options.notifyTag)
   } catch (error) {
     return {
       schema: 1,
@@ -366,7 +475,10 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
     }
   }
 
-  const comparison = installed.version === undefined ? undefined : compareVersions(parsed.latest.version, installed.version)
+  const comparison =
+    installed.version === undefined || parsed.notify.available !== true
+      ? undefined
+      : compareVersions(parsed.notify.version, installed.version)
   const relation = comparison === undefined ? 'unknown' : comparison > 0 ? 'behind' : comparison < 0 ? 'ahead' : 'current'
   const updateAvailable = relation === 'behind'
   const hasLocalVersion = installed.version !== undefined
@@ -374,7 +486,7 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
   // unknown layout must not be told to run a global npm install.
   const command =
     hasLocalVersion && updateAvailable && installed.installKind !== 'unknown'
-      ? upgradeCommand(installed.installKind, options.packageName)
+      ? upgradeCommand(installed.installKind, options.packageName, parsed.notify.tag)
       : undefined
 
   return {
@@ -384,6 +496,8 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
     packageName: options.packageName,
     installed: {
       ...installed,
+      published: parsed.installedPublished,
+      distTags: parsed.installedTags,
       publishedAt: parsed.installedPublishedAt,
     },
     latest: {
@@ -391,6 +505,17 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
       publishedAt: parsed.latest.publishedAt,
       distTag: 'latest',
     },
+    notify: {
+      requested: parsed.notify.requested,
+      available: parsed.notify.available,
+      ...(parsed.notify.tag === undefined ? {} : { tag: parsed.notify.tag }),
+      ...(parsed.notify.version === undefined ? {} : { version: parsed.notify.version }),
+      ...(parsed.notify.publishedAt === undefined ? {} : { publishedAt: parsed.notify.publishedAt }),
+      ...(parsed.notify.reason === undefined ? {} : { reason: parsed.notify.reason }),
+      ...(parsed.notify.error === undefined ? {} : { error: parsed.notify.error }),
+      relation,
+    },
+    availableTags: parsed.availableTags,
     updateAvailable,
     relation,
     upgradeCommand: command,
@@ -405,31 +530,46 @@ export async function requestStatus({ options, installation, fetchImpl = globalT
  * are retried at most once a minute.
  */
 export function createStatusReader({ options, installation, fetchImpl = globalThis.fetch, now = Date.now }) {
+  const currentOptions = typeof options === 'function' ? options : () => options
   let last
+  let lastTag
   let fetchedAt = 0
   let inflight
+  let inflightTag
+  let generation = 0
 
-  const ttl = () => {
-    const millis = options.checkIntervalMinutes * 60_000
+  const ttl = (current) => {
+    const millis = current.checkIntervalMinutes * 60_000
     if (last !== undefined && typeof last.error === 'string' && last.error.length > 0) return Math.min(millis, 60_000)
     return millis
   }
 
   const read = (force = false) => {
-    if (force !== true && last !== undefined && now() - fetchedAt < ttl()) {
+    const current = currentOptions()
+    const tagChanged = last !== undefined && lastTag !== current.notifyTag
+    if (force !== true && tagChanged !== true && last !== undefined && now() - fetchedAt < ttl(current)) {
       return Promise.resolve({ ...last, cached: true })
     }
-    if (inflight !== undefined) return inflight
-    inflight = requestStatus({ options, installation, fetchImpl, now })
+    if (inflight !== undefined && inflightTag === current.notifyTag) return inflight
+    const requestGeneration = ++generation
+    const promise = requestStatus({ options: current, installation, fetchImpl, now })
       .then((payload) => {
-        last = payload
-        fetchedAt = now()
+        if (requestGeneration === generation) {
+          last = payload
+          lastTag = current.notifyTag
+          fetchedAt = now()
+        }
         return payload
       })
       .finally(() => {
-        inflight = undefined
+        if (inflight === promise) {
+          inflight = undefined
+          inflightTag = undefined
+        }
       })
-    return inflight
+    inflight = promise
+    inflightTag = current.notifyTag
+    return promise
   }
 
   return read
@@ -444,9 +584,10 @@ function sendJson(response, statusCode, body) {
 
 /** Host plugin entry point. */
 export function apply(ctx, config) {
-  const options = normalizeOptions(config)
-  const installation = resolveInstallation(options.packageName)
-  const readStatus = createStatusReader({ options, installation })
+  const readOptions = () => normalizeOptions(config)
+  const installation = resolveInstallation(readOptions().packageName)
+  const readStatus = createStatusReader({ options: readOptions, installation })
+  const entryId = typeof ctx.fiber?.entry?.options?.id === 'string' ? ctx.fiber.entry.options.id : undefined
 
   // Warm the cache once at load so the first page fetch is instant. A failure
   // is stored in the cached payload and shown in the UI, so it needs no log.
@@ -477,7 +618,7 @@ export function apply(ctx, config) {
           const force = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
           try {
             const payload = await readStatus(force)
-            const body = JSON.stringify(payload)
+            const body = JSON.stringify(entryId === undefined ? payload : { ...payload, entryId })
             response.statusCode = 200
             response.setHeader('content-type', 'application/json; charset=utf-8')
             response.setHeader('cache-control', 'no-store')
@@ -486,6 +627,7 @@ export function apply(ctx, config) {
             sendJson(response, 500, {
               schema: 1,
               error: error instanceof Error ? error.message : String(error),
+              ...(entryId === undefined ? {} : { entryId }),
             })
           }
         },

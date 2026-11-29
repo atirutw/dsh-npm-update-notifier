@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { STATUS_ROUTE, apply } from '../index.js'
+import { Config, STATUS_ROUTE, apply } from '../index.js'
 
 /** Minimal Cordis context + ServerResponse doubles for the route wiring. */
-function installPlugin(t, config = { packageName: '@example/definitely-not-installed' }) {
+function installPlugin(t, config = { packageName: '@example/definitely-not-installed' }, extra = {}) {
   let route
   const ctx = {
     effect(callback) {
@@ -21,6 +21,7 @@ function installPlugin(t, config = { packageName: '@example/definitely-not-insta
         return () => {}
       },
     },
+    ...extra,
   }
   apply(ctx, config)
   assert.ok(route, 'apply registered a web route')
@@ -66,6 +67,26 @@ test('GET returns a JSON payload carrying the installation error', async (t) => 
   assert.equal(payload.schema, 1)
   assert.match(payload.error, /Could not find @example\/definitely-not-installed/)
   assert.equal(payload.updateAvailable, false)
+})
+
+test('GET carries the Loader entry id used by the settings form', async (t) => {
+  const route = installPlugin(
+    t,
+    { packageName: '@example/definitely-not-installed' },
+    { fiber: { entry: { options: { id: 'dsh-npm-update-notifier' } } } },
+  )
+  const response = await invoke(route, { method: 'GET', url: STATUS_ROUTE })
+  const payload = JSON.parse(response.body)
+  assert.equal(payload.entryId, 'dsh-npm-update-notifier')
+})
+
+test('apply accepts a validated Config with a volatile notifyTag', async (t) => {
+  const config = Config({ packageName: '@example/definitely-not-installed', notifyTag: 'alpha' })
+  const route = installPlugin(t, config, { fiber: { entry: { options: { id: 'notifier-row' } } } })
+  const response = await invoke(route, { method: 'GET', url: STATUS_ROUTE })
+  const payload = JSON.parse(response.body)
+  assert.equal(payload.entryId, 'notifier-row')
+  assert.match(payload.error, /Could not find @example\/definitely-not-installed/)
 })
 
 test('POST is rejected with 405 and an Allow header', async (t) => {

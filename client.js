@@ -4,7 +4,8 @@
  * Reads the Host half's status route and adds two things to the web UI:
  *
  * - a "DSH updates" row in Settings → General showing the installed version,
- *   the latest npm release, and when each was published;
+ *   the watched npm tag's release, when each was published, and a selector for
+ *   which tag to watch;
  * - a dismissible notice in the frame overlay when a newer release exists.
  *
  * No Harness Client package is imported: React is the only runtime module and
@@ -29,6 +30,16 @@ window.__ModuleLoader__.load({
       'row.installedNoDate': 'Installed {version}',
       'row.latest': 'Latest on npm: {version} · published {published}',
       'row.latestNoDate': 'Latest on npm: {version}',
+      'row.notifyTarget': 'Tag {tag}: {version} · published {published}',
+      'row.notifyTargetNoDate': 'Tag {tag}: {version}',
+      'row.notifyTagLabel': 'Notify about',
+      'row.notifyTagUnavailable': 'The "{tag}" tag is not currently on the registry.',
+      'row.notifyTagUnpublished': 'The "{tag}" tag points to an unpublished version.',
+      'row.notifyTagUnavailableOption': '{tag} (unavailable)',
+      'row.notifyTagLatestOption': 'Latest (default)',
+      'row.notifyTagSaveFailed': "Couldn't save the notification tag.",
+      'row.notifyTagReadOnly': 'The notification tag is configured in the profile.',
+      'row.updateWith': 'Update with',
       'row.checkingStatus': 'Checking npm for updates…',
       'row.missingInstall': "Couldn't locate the installed DSH package.",
       'row.error': 'Update check failed.',
@@ -42,6 +53,9 @@ window.__ModuleLoader__.load({
       'status.upToDate': 'Up to date',
       'status.updateAvailable': 'Update available',
       'status.ahead': 'Local build',
+      'status.aheadTag': 'Newer than {tag}',
+      'status.channel': '{tag} channel',
+      'status.tagUnavailable': 'Tag unavailable',
       'error.timeout': 'The npm registry did not answer in time.',
       'error.http': 'The npm registry answered HTTP {status}.',
       'error.network': 'Could not reach the npm registry.',
@@ -51,6 +65,8 @@ window.__ModuleLoader__.load({
       'notice.title': 'DSH update available',
       'notice.body': 'Version {latest} is on npm, published {published}. You are running {installed}.',
       'notice.bodyNoDate': 'Version {latest} is on npm. You are running {installed}.',
+      'notice.bodyTag': 'Version {version} is on the "{tag}" tag, published {published}. You are running {installed}.',
+      'notice.bodyTagNoDate': 'Version {version} is on the "{tag}" tag. You are running {installed}.',
       'notice.commandLabel': 'Update with',
       'notice.copyCommand': 'Copy update command',
       'notice.dismiss': 'Dismiss',
@@ -238,6 +254,21 @@ window.__ModuleLoader__.load({
       return state
     }
 
+    /** Subscribe to this plugin row's settings form, when the Host serves it. */
+    function useConfigForm(ctx, entryId) {
+      const [snapshot, setSnapshot] = React.useState(undefined)
+      React.useEffect(() => {
+        if (typeof entryId !== 'string' || entryId.length === 0 || ctx.configForms === undefined) {
+          setSnapshot(undefined)
+          return undefined
+        }
+        const form = ctx.configForms.get(entryId)
+        setSnapshot(form.getSnapshot())
+        return form.subscribe(() => setSnapshot(form.getSnapshot()))
+      }, [ctx, entryId])
+      return snapshot
+    }
+
     function useLocale(ctx) {
       const [snapshot, setSnapshot] = React.useState(() => ctx.locale.getSnapshot())
       React.useEffect(() => ctx.locale.subscribe(() => setSnapshot(ctx.locale.getSnapshot())), [ctx])
@@ -279,18 +310,38 @@ window.__ModuleLoader__.load({
     // Settings → General row
     // ---------------------------------------------------------------------
 
-    function UpdatesRow({ store, t, locale }) {
+    function UpdatesRow({ store, t, locale, ctx }) {
       const state = useStatus(store)
       const payload = state.payload
       const installed = payload?.installed
       const latest = payload?.latest
+      const notify = payload?.notify
+      const notifyAvailable = notify?.available === true
+      const notifyTag = notifyAvailable ? notify.tag : undefined
+      const configuredTag = notify?.requested ?? 'latest'
+      const form = useConfigForm(ctx, payload?.entryId)
+      const [savingTag, setSavingTag] = React.useState(false)
+      const [pendingTag, setPendingTag] = React.useState(undefined)
+      const [tagSaveError, setTagSaveError] = React.useState(undefined)
+      const formTag = form?.value?.notifyTag
+      React.useEffect(() => {
+        if (
+          typeof formTag !== 'string' ||
+          typeof payload?.notify?.requested !== 'string' ||
+          formTag === payload.notify.requested
+        ) return
+        void store.load(true)
+      }, [formTag, payload?.notify?.requested, store])
+
       const busy = state.phase === 'loading' || state.phase === 'refreshing'
       const error = state.error ?? (typeof payload?.error === 'string' ? payload.error : undefined)
-      const updateAvailable = payload?.updateAvailable === true && latest !== undefined
+      const updateAvailable = payload?.updateAvailable === true && notifyAvailable
       const installedPublished = formatPublished(installed?.publishedAt, locale)
+      const notifyPublished = formatPublished(notify?.publishedAt, locale)
       const latestPublished = formatPublished(latest?.publishedAt, locale)
       const checked = formatRelative(payload?.checkedAt, locale)
       const checkedTitle = formatDateTime(payload?.checkedAt, locale)
+      const relation = payload?.relation
       const source = installed?.installKind
       const sourceLabel =
         source === 'npm'
@@ -302,17 +353,107 @@ window.__ModuleLoader__.load({
               : t('row.source.unknown')
       const installMissing = payload !== undefined && installed?.version === undefined
       const errorView = error !== undefined && !installMissing ? describeError(error, t) : undefined
+      const notifyIssue = payload !== undefined && notify?.available === false
+        ? {
+            message: notify.reason === 'unpublished'
+              ? t('row.notifyTagUnpublished', { tag: notify.requested })
+              : t('row.notifyTagUnavailable', { tag: notify.requested }),
+            detail: notify.error,
+          }
+        : undefined
+      const channel = (installed?.distTags ?? []).find((tag) => tag !== 'latest')
+      const displayTag = notifyTag ?? configuredTag
 
       const status =
         error !== undefined || payload === undefined
           ? null
-          : payload.relation === 'behind'
-            ? h(StatusPill, { tone: 'update', label: t('status.updateAvailable') })
-            : payload.relation === 'current'
-              ? h(StatusPill, { tone: 'current', label: t('status.upToDate') })
-              : payload.relation === 'ahead'
-                ? h(StatusPill, { tone: 'neutral', label: t('status.ahead') })
-                : null
+          : notify?.available === false
+            ? h(StatusPill, { tone: 'neutral', label: t('status.tagUnavailable') })
+            : relation === 'behind'
+              ? h(StatusPill, { tone: 'update', label: t('status.updateAvailable') })
+              : relation === 'current'
+                ? h(StatusPill, { tone: 'current', label: t('status.upToDate') })
+                : relation === 'ahead'
+                  ? installed?.published === false
+                    ? h(StatusPill, { tone: 'neutral', label: t('status.ahead') })
+                    : channel !== undefined && channel !== notifyTag
+                      ? h(StatusPill, { tone: 'neutral', label: t('status.channel', { tag: channel }) })
+                      : h(StatusPill, { tone: 'neutral', label: t('status.aheadTag', { tag: displayTag }) })
+                  : null
+
+      const tagOptions = (Array.isArray(payload?.availableTags) ? payload.availableTags : []).map(({ tag, version }) => ({
+        tag,
+        version,
+        unavailable: false,
+      }))
+      if (!tagOptions.some((option) => option.tag === 'latest')) {
+        tagOptions.unshift({ tag: 'latest', version: latest?.version, unavailable: false })
+      }
+      const selectValue = pendingTag ?? form?.value?.notifyTag ?? configuredTag
+      if (!tagOptions.some((option) => option.tag === selectValue)) {
+        tagOptions.push({ tag: selectValue, version: undefined, unavailable: true })
+      }
+      const optionLabel = (option) => {
+        if (option.tag === 'latest') {
+          return option.version === undefined
+            ? t('row.notifyTagLatestOption')
+            : `${t('row.notifyTagLatestOption')} — ${option.version}`
+        }
+        return option.unavailable === true
+          ? t('row.notifyTagUnavailableOption', { tag: option.tag })
+          : `${option.tag} — ${option.version}`
+      }
+      const changeTag = (event) => {
+        const next = event.target.value
+        if (form === undefined || next === selectValue) return
+        setPendingTag(next)
+        setSavingTag(true)
+        setTagSaveError(undefined)
+        let saving
+        try {
+          saving = form.set('notifyTag', next)
+        } catch {
+          setSavingTag(false)
+          setPendingTag(undefined)
+          setTagSaveError(t('row.notifyTagSaveFailed'))
+          return
+        }
+        saving
+          .then((accepted) => {
+            if (accepted !== true) {
+              setPendingTag(undefined)
+              setTagSaveError(t('row.notifyTagSaveFailed'))
+              return
+            }
+            setPendingTag(undefined)
+            void store.load(true)
+          })
+          .catch(() => {
+            setPendingTag(undefined)
+            setTagSaveError(t('row.notifyTagSaveFailed'))
+          })
+          .finally(() => setSavingTag(false))
+      }
+
+      const formReady = form !== undefined && form.status === 'ready'
+      const canEditTag = formReady && form.writable === true && !savingTag
+      const selectVisible = form !== undefined && form.status !== 'unavailable'
+      const targetLine =
+        notifyAvailable === true
+          ? relation !== 'current'
+            ? notifyTag === 'latest'
+              ? notifyPublished === undefined
+                ? t('row.latestNoDate', { version: notify.version })
+                : t('row.latest', { version: notify.version, published: notifyPublished })
+              : notifyPublished === undefined
+                ? t('row.notifyTargetNoDate', { tag: notify.tag, version: notify.version })
+                : t('row.notifyTarget', { tag: notify.tag, version: notify.version, published: notifyPublished })
+            : undefined
+          : latest !== undefined
+            ? latestPublished === undefined
+              ? t('row.latestNoDate', { version: latest.version })
+              : t('row.latest', { version: latest.version, published: latestPublished })
+            : undefined
 
       return h(
         'div',
@@ -334,17 +475,17 @@ window.__ModuleLoader__.load({
               : error === undefined
                 ? h('div', { className: 'dsh-nmu-row-description' }, t('row.checkingStatus'))
                 : null,
-          latest !== undefined && payload?.relation !== 'current'
-            ? h(
-                'div',
-                { className: 'dsh-nmu-row-description' },
-                latestPublished === undefined
-                  ? t('row.latestNoDate', { version: latest.version })
-                  : t('row.latest', { version: latest.version, published: latestPublished }),
-              )
+          targetLine !== undefined
+            ? h('div', { className: 'dsh-nmu-row-description' }, targetLine)
             : null,
           errorView !== undefined
             ? h('div', { className: 'dsh-nmu-row-error', role: 'alert', title: errorView.detail }, errorView.message)
+            : null,
+          notifyIssue !== undefined
+            ? h('div', { className: 'dsh-nmu-row-warning', role: 'status', title: notifyIssue.detail }, notifyIssue.message)
+            : null,
+          tagSaveError !== undefined
+            ? h('div', { className: 'dsh-nmu-row-warning', role: 'alert' }, tagSaveError)
             : null,
           updateAvailable && typeof payload?.upgradeCommand === 'string'
             ? h(
@@ -373,6 +514,35 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dsh-nmu-row-controls' },
+          selectVisible
+            ? h(
+                'label',
+                { className: 'dsh-nmu-select' },
+                h('span', { className: 'dsh-nmu-select-label' }, t('row.notifyTagLabel')),
+                h(
+                  'select',
+                  {
+                    value: selectValue,
+                    disabled: !canEditTag,
+                    'aria-busy': savingTag,
+                    'aria-label': t('row.notifyTagLabel'),
+                    title: formReady && form.writable === false ? t('row.notifyTagReadOnly') : undefined,
+                    onChange: changeTag,
+                  },
+                  tagOptions.map((option) =>
+                    h(
+                      'option',
+                      {
+                        key: option.tag,
+                        value: option.tag,
+                        disabled: option.unavailable === true && option.tag !== selectValue,
+                      },
+                      optionLabel(option),
+                    ),
+                  ),
+                ),
+              )
+            : null,
           status,
           h(
             'button',
@@ -398,24 +568,35 @@ window.__ModuleLoader__.load({
     function UpdateNotice({ store, t, locale }) {
       const state = useStatus(store)
       const payload = state.payload
-      const latest = payload?.latest
       const installed = payload?.installed
+      const notify = payload?.notify
+      const notifyAvailable = notify?.available === true
+      const noticeTag = notifyAvailable ? notify.tag : undefined
+      const noticeVersion = notifyAvailable ? notify.version : undefined
+      const noticeKey = noticeTag !== undefined && noticeVersion !== undefined ? `${noticeTag}@${noticeVersion}` : undefined
       const [dismissedFor, setDismissedFor] = React.useState(readDismissedVersion)
 
+      const dismissed =
+        noticeKey !== undefined &&
+        (dismissedFor === noticeKey || (noticeTag === 'latest' && dismissedFor === noticeVersion))
       const visible =
-        payload?.updateAvailable === true && latest !== undefined && installed?.version !== undefined && dismissedFor !== latest.version
-      const published = visible ? formatRelative(latest.publishedAt, locale) : undefined
-      const publishedTitle = visible ? formatPublished(latest.publishedAt, locale) : undefined
+        payload?.updateAvailable === true && noticeKey !== undefined && installed?.version !== undefined && !dismissed
+      const published = visible ? formatRelative(notify.publishedAt, locale) : undefined
+      const publishedTitle = visible ? formatPublished(notify.publishedAt, locale) : undefined
       const body = !visible
         ? ''
-        : published === undefined
-          ? t('notice.bodyNoDate', { latest: latest.version, installed: installed.version })
-          : t('notice.body', { latest: latest.version, installed: installed.version, published })
+        : noticeTag === 'latest'
+          ? published === undefined
+            ? t('notice.bodyNoDate', { latest: noticeVersion, installed: installed.version })
+            : t('notice.body', { latest: noticeVersion, installed: installed.version, published })
+          : published === undefined
+            ? t('notice.bodyTagNoDate', { version: noticeVersion, tag: noticeTag, installed: installed.version })
+            : t('notice.bodyTag', { version: noticeVersion, tag: noticeTag, installed: installed.version, published })
 
       const dismiss = () => {
-        if (!visible) return
-        writeDismissedVersion(latest.version)
-        setDismissedFor(latest.version)
+        if (!visible || noticeKey === undefined) return
+        writeDismissedVersion(noticeKey)
+        setDismissedFor(noticeKey)
       }
 
       return h(
@@ -479,6 +660,7 @@ window.__ModuleLoader__.load({
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 24px;
   padding: 16px 0;
   border-bottom: .5px solid var(--dsw-alias-border-l2);
@@ -488,7 +670,29 @@ window.__ModuleLoader__.load({
 .dsh-nmu-row-description { margin-top: 4px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .dsh-nmu-row-meta { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .dsh-nmu-row-error { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }
-.dsh-nmu-row-controls { display: flex; align-items: center; gap: 8px; flex: none; }
+.dsh-nmu-row-warning { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-business-primary)); overflow-wrap: anywhere; }
+.dsh-nmu-row-controls { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; flex: none; }
+.dsh-nmu-select { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.dsh-nmu-select-label { white-space: nowrap; }
+.dsh-nmu-select select {
+  min-height: 28px;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-2);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  padding: 0 8px;
+  max-width: 220px;
+  cursor: pointer;
+}
+.dsh-nmu-select select:disabled { cursor: default; opacity: .6; }
+.dsh-nmu-select select:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary)));
+  outline-offset: 2px;
+}
 .dsh-nmu-command { display: flex; align-items: center; gap: 8px; margin-top: 8px; min-width: 0; }
 .dsh-nmu-command-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
 .dsh-nmu-command-text {
@@ -642,7 +846,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'configForms'],
       apply(ctx) {
         const store = createStatusStore()
         const t = ctx.locale.bind(NS)
@@ -654,7 +858,7 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('settings.general.item', () =>
           ctx.slots.register({ name: 'settings.general.item', id: NS, order: 35 }, () => {
             const locale = useLocale(ctx)
-            return h(UpdatesRow, { store, t, locale })
+            return h(UpdatesRow, { store, t, locale, ctx })
           }),
         )
         ctx.slots.inject('shell.overlay', () =>

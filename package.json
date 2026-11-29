@@ -26,6 +26,9 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.0-alpha.2"
+  },
   "files": [
     "index.js",
     "client.js",
