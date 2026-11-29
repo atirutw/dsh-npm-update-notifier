@@ -318,20 +318,25 @@ window.__ModuleLoader__.load({
       const notify = payload?.notify
       const notifyAvailable = notify?.available === true
       const notifyTag = notifyAvailable ? notify.tag : undefined
-      const configuredTag = notify?.requested ?? 'latest'
+      const statusTag = typeof notify?.requested === 'string' ? notify.requested : undefined
+      const configuredTag = statusTag ?? 'latest'
       const form = useConfigForm(ctx, payload?.entryId)
       const [savingTag, setSavingTag] = React.useState(false)
       const [pendingTag, setPendingTag] = React.useState(undefined)
       const [tagSaveError, setTagSaveError] = React.useState(undefined)
       const formTag = form?.value?.notifyTag
       React.useEffect(() => {
+        if (pendingTag === undefined) return
+        if (statusTag === pendingTag || formTag === pendingTag) setPendingTag(undefined)
+      }, [pendingTag, statusTag, formTag])
+      React.useEffect(() => {
         if (
           typeof formTag !== 'string' ||
-          typeof payload?.notify?.requested !== 'string' ||
-          formTag === payload.notify.requested
+          statusTag === undefined ||
+          formTag === statusTag
         ) return
         void store.load(true)
-      }, [formTag, payload?.notify?.requested, store])
+      }, [formTag, statusTag, store])
 
       const busy = state.phase === 'loading' || state.phase === 'refreshing'
       const error = state.error ?? (typeof payload?.error === 'string' ? payload.error : undefined)
@@ -389,7 +394,7 @@ window.__ModuleLoader__.load({
       if (!tagOptions.some((option) => option.tag === 'latest')) {
         tagOptions.unshift({ tag: 'latest', version: latest?.version, unavailable: false })
       }
-      const selectValue = pendingTag ?? form?.value?.notifyTag ?? configuredTag
+      const selectValue = pendingTag ?? statusTag ?? formTag ?? configuredTag
       if (!tagOptions.some((option) => option.tag === selectValue)) {
         tagOptions.push({ tag: selectValue, version: undefined, unavailable: true })
       }
@@ -406,31 +411,33 @@ window.__ModuleLoader__.load({
       const changeTag = (event) => {
         const next = event.target.value
         if (form === undefined || next === selectValue) return
-        setPendingTag(next)
-        setSavingTag(true)
-        setTagSaveError(undefined)
-        let saving
-        try {
-          saving = form.set('notifyTag', next)
-        } catch {
-          setSavingTag(false)
-          setPendingTag(undefined)
+        const entryId = payload?.entryId
+        if (typeof entryId !== 'string' || entryId.length === 0) {
           setTagSaveError(t('row.notifyTagSaveFailed'))
           return
         }
-        saving
-          .then((accepted) => {
-            if (accepted !== true) {
+        setPendingTag(next)
+        setSavingTag(true)
+        setTagSaveError(undefined)
+        Promise.resolve()
+          .then(() => ctx.remote.settings.mutate(
+            entryId,
+            [{ op: 'set', path: ['notifyTag'], value: next }],
+            undefined,
+          ))
+          .then((response) => {
+            if (response.ok !== true) {
+              const detail = response.error?.message ?? response.error?.code ?? 'the Host refused the write'
               setPendingTag(undefined)
-              setTagSaveError(t('row.notifyTagSaveFailed'))
+              setTagSaveError(`${t('row.notifyTagSaveFailed')} ${detail}`)
               return
             }
-            setPendingTag(undefined)
             void store.load(true)
           })
-          .catch(() => {
+          .catch((error) => {
             setPendingTag(undefined)
-            setTagSaveError(t('row.notifyTagSaveFailed'))
+            const detail = error instanceof Error ? error.message : String(error)
+            setTagSaveError(`${t('row.notifyTagSaveFailed')} ${detail}`)
           })
           .finally(() => setSavingTag(false))
       }
@@ -846,7 +853,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'configForms'],
+      inject: ['slots', 'locale', 'configForms', 'remote', 'remote.settings'],
       apply(ctx) {
         const store = createStatusStore()
         const t = ctx.locale.bind(NS)
